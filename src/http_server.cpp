@@ -1,16 +1,84 @@
 #include "http/http_server.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <fstream>
 #include <iomanip>
 #include <nlohmann/json.hpp>
 #include <sstream>
+#include <stdexcept>
+
+#include <indooruav_waypoint/cruise_route.hpp>
+#include <ros/master.h>
 
 namespace indooruav_http {
 
 namespace {
 const char* kJsonContentType = "application/json";
+
+std::string ShellQuote(const std::string& value) {
+    std::string quoted = "'";
+    for (const char ch : value) {
+        if (ch == '\'') quoted += "'\\''";
+        else quoted += ch;
+    }
+    return quoted + "'";
+}
+
+std::string ForwardPauseLaunchArgs() {
+    const std::string avoidance_package = ros::package::getPath("indooruav_avoidance");
+    if (avoidance_package.empty()) {
+        throw std::runtime_error("indooruav_avoidance package not found");
+    }
+    const std::string config_path = avoidance_package + "/config/spatial_observation.yaml";
+    const YAML::Node config = YAML::LoadFile(config_path);
+    const YAML::Node modes = config["forward_pause_modes"];
+    if (!modes) return {};
+    if (!modes.IsMap() || modes.size() != 3) {
+        throw std::runtime_error("forward_pause_modes requires climb, roof_cruise and descend");
+    }
+
+    bool hover_requested = false;
+    for (const std::string stage : {"climb", "roof_cruise", "descend"}) {
+        const auto mode = modes[stage].as<std::string>();
+        if (mode == "hover_only") {
+            hover_requested = true;
+        } else if (mode != "off" && !(mode == "stage_avoidance" && stage != "descend")) {
+            throw std::runtime_error("unsupported forward_pause_modes/" + stage + ": " + mode);
+        }
+    }
+    if (!hover_requested) return {};
+
+    const auto waypoint_package = ros::package::getPath("indooruav_waypoint");
+    try {
+        const YAML::Node tracker = YAML::LoadFile(waypoint_package + "/config/config.yaml")
+                                   ["indooruav_waypoint"]["waypoint_tracker"];
+        auto route_path = tracker["waypoints_file_path"].as<std::string>();
+        if (route_path.empty()) throw std::runtime_error("empty waypoint path");
+        if (route_path.front() != '/') {
+            const auto route_package = ros::package::getPath(
+                tracker["waypoints_package_name"].as<std::string>("indooruav_waypoint"));
+            if (route_package.empty()) throw std::runtime_error("waypoints package not found");
+            route_path = route_package + "/" + route_path;
+        }
+        const auto documents = YAML::LoadAllFromFile(route_path);
+        if (documents.size() != 1) throw std::runtime_error("expected one waypoint YAML document");
+        const auto route = indooruav_waypoint::ParseStagedRoute(documents.front());
+        if (std::none_of(route.points.begin(), route.points.end(),
+                         [](const indooruav_waypoint::RoutePoint& point) { return point.stop; })) {
+            throw std::runtime_error("route has no stop waypoint");
+        }
+    } catch (const std::exception& error) {
+        ROS_WARN("[Launch] Forward obstacle pause off for the selected route: %s", error.what());
+        return {};
+    }
+
+    return " " + ShellQuote("forward_obstacle_pause_config:=" + config_path) +
+           " " + ShellQuote("forward_pause_cloud_frame:=" + config["cloud_frame"].as<std::string>("")) +
+           " forward_pause_source_ros_clock:=" +
+           (config["source_clock_confirmed"].as<bool>(false) ? "true" : "false");
+}
 
 std::string ReadYamlValue(const std::string& file_path, const std::string& key) {
     try {
@@ -667,8 +735,7 @@ void HttpServer::HandleCommand(const httplib::Request& req, httplib::Response& r
                  site_id,
                  device_id,
                  command_mode);
-        LaunchNodesForTakeoff();
-        SendResult(res, 1);
+        SendResult(res, LaunchNodesForTakeoff() ? 1 : 2);
         return;
     }
 
@@ -819,19 +886,25 @@ void HttpServer::StateCallback(const std_msgs::String::ConstPtr& msg) {
 }
 
 // 收到起飞命令时启动所有节点，30秒后自动发起飞指令
-void HttpServer::LaunchNodesForTakeoff() {
-    // 检查状态机状态，只有待机状态才允许起飞
-    {
-        std::lock_guard<std::mutex> lock(state_mutex_);
-        if (current_state_ != "Await") {
-            ROS_WARN("[Launch] State machine is '%s', not Await, ignoring takeoff",
-                     current_state_.c_str());
-            return;
-        }
+bool HttpServer::LaunchNodesForTakeoff() {
+    std::string forward_pause_args;
+    try {
+        forward_pause_args = ForwardPauseLaunchArgs();
+    } catch (const std::exception& error) {
+        ROS_ERROR("[Launch] Invalid forward obstacle pause configuration: %s", error.what());
+        return false;
     }
 
-    // 清理之前可能残留的定时器
-    takeoff_timer_.stop();
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (current_state_ != "Await" || takeoff_pending_) {
+            ROS_WARN("[Launch] Ignoring duplicate or non-Await takeoff request (state=%s)",
+                     current_state_.c_str());
+            return false;
+        }
+        takeoff_pending_ = true;
+        forward_pause_requested_ = !forward_pause_args.empty();
+    }
 
     const std::string ws = ros::package::getPath("indooruav_http") + "/../..";
     const std::string shell_dir = ws + "/src/indooruav_core/shell";
@@ -859,7 +932,8 @@ void HttpServer::LaunchNodesForTakeoff() {
 
     // 5. 启动航线跟踪节点
     ROS_INFO("[Launch] Starting waypoint tracker...");
-    system(("bash " + shell_dir + "/bringup_waypoint_tracker.sh &").c_str());
+    system(("bash " + ShellQuote(shell_dir + "/bringup_waypoint_tracker.sh") +
+            " http_patrol:=true" + forward_pause_args + " &").c_str());
 
     // 6. 启动降落节点
     ROS_INFO("[Launch] Starting landing node...");
@@ -873,11 +947,35 @@ void HttpServer::LaunchNodesForTakeoff() {
     // 8. 30秒后自动发起飞指令
     ROS_INFO("[Launch] Will send takeoff command in 30 seconds...");
     takeoff_timer_ = nh_.createTimer(ros::Duration(30.0), &HttpServer::DelayedTakeoffCommand, this, /*oneshot=*/true);
+    return true;
 }
 
-void HttpServer::DelayedTakeoffCommand(const ros::TimerEvent& event) {
-    ROS_INFO("[Launch] 30s delay elapsed, sending takeoff command...");
-    CallCommandService(1);
+void HttpServer::DelayedTakeoffCommand(const ros::TimerEvent&) {
+    bool avoidance_requested;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        avoidance_requested = forward_pause_requested_;
+    }
+
+    bool launch_ready = true;
+    if (avoidance_requested) {
+        ros::V_string nodes;
+        launch_ready = ros::master::getNodes(nodes);
+        for (const std::string required : {
+                 "/waypoint_tracker_node", "/forward_obstacle_pause", "/livox_observation"}) {
+            launch_ready = launch_ready &&
+                std::find(nodes.begin(), nodes.end(), required) != nodes.end();
+        }
+    }
+    if (launch_ready) {
+        ROS_INFO("[Launch] 30s delay elapsed, sending takeoff command...");
+        CallCommandService(1);
+    } else {
+        ROS_ERROR("[Launch] Takeoff skipped because the requested forward obstacle pause launch did not start.");
+    }
+
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    takeoff_pending_ = false;
 }
 
 }  // namespace indooruav_http

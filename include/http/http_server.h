@@ -38,7 +38,7 @@ private:
 	void HandlePointAngleSet(const httplib::Request& req, httplib::Response& res);
 
 	void StateCallback(const std_msgs::String::ConstPtr& msg);
-	void LaunchNodesForTakeoff();
+	bool LaunchNodesForTakeoff();
 	void DelayedTakeoffCommand(const ros::TimerEvent& event);
 
 	bool CallCommandService(int command_mode);
@@ -66,6 +66,8 @@ private:
 	double command_service_wait_timeout_sec_ = 1.0;
 
 	ros::Timer takeoff_timer_;
+	bool takeoff_pending_ = false;
+	bool forward_pause_requested_ = false;
 	std::vector<pid_t> launched_pids_;
 
 	ros::Subscriber state_sub_;
