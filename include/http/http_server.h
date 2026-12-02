@@ -10,6 +10,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include <nav_msgs/Odometry.h>
 #include <ros/package.h>
 #include <ros/ros.h>
 #include <std_msgs/String.h>
@@ -38,6 +39,7 @@ private:
 	void HandlePointAngleSet(const httplib::Request& req, httplib::Response& res);
 
 	void StateCallback(const std_msgs::String::ConstPtr& msg);
+	void LocalizationCallback(const nav_msgs::Odometry::ConstPtr& msg);
 	bool LaunchNodesForTakeoff();
 	void DelayedTakeoffCommand(const ros::TimerEvent& event);
 
@@ -69,6 +71,11 @@ private:
 	bool takeoff_pending_ = false;
 	bool forward_pause_requested_ = false;
 	std::vector<pid_t> launched_pids_;
+
+	ros::Subscriber localization_sub_;
+	ros::Time localization_stamp_;
+	ros::SteadyTime localization_received_;
+	ros::Time takeoff_requested_at_;
 
 	ros::Subscriber state_sub_;
 	std::string current_state_{"Await"};

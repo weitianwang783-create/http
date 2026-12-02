@@ -9,6 +9,7 @@
 #include <sstream>
 #include <stdexcept>
 
+#include <indooruav_localize/SlamRelocCheck.h>
 #include <indooruav_waypoint/cruise_route.hpp>
 #include <ros/master.h>
 
@@ -476,6 +477,7 @@ HttpServer::HttpServer(ros::NodeHandle& nh, int port)
     // 订阅状态机状态，防止重复起飞
     state_sub_ = nh_.subscribe("/indooruav_core/state_machine/state", 1,
                                 &HttpServer::StateCallback, this);
+    localization_sub_ = nh_.subscribe("/Odometry_global", 1, &HttpServer::LocalizationCallback, this);
 }
 
 // 析构时停止HTTP服务
@@ -885,6 +887,19 @@ void HttpServer::StateCallback(const std_msgs::String::ConstPtr& msg) {
     current_state_ = msg->data;
 }
 
+void HttpServer::LocalizationCallback(const nav_msgs::Odometry::ConstPtr& msg) {
+    const auto& position = msg->pose.pose.position;
+    const auto& rotation = msg->pose.pose.orientation;
+    const double squared_norm = rotation.x * rotation.x + rotation.y * rotation.y +
+                                rotation.z * rotation.z + rotation.w * rotation.w;
+    const bool valid = !msg->header.stamp.isZero() && !msg->header.frame_id.empty() &&
+        !msg->child_frame_id.empty() && std::isfinite(position.x) && std::isfinite(position.y) &&
+        std::isfinite(position.z) && std::isfinite(squared_norm) && std::abs(squared_norm - 1.0) <= 0.01;
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    localization_stamp_ = valid ? msg->header.stamp : ros::Time();
+    localization_received_ = ros::SteadyTime::now();
+}
+
 // 收到起飞命令时启动所有节点，30秒后自动发起飞指令
 bool HttpServer::LaunchNodesForTakeoff() {
     std::string forward_pause_args;
@@ -903,6 +918,8 @@ bool HttpServer::LaunchNodesForTakeoff() {
             return false;
         }
         takeoff_pending_ = true;
+        takeoff_requested_at_ = ros::Time::now();
+        localization_stamp_ = ros::Time();
         forward_pause_requested_ = !forward_pause_args.empty();
     }
 
@@ -951,9 +968,30 @@ bool HttpServer::LaunchNodesForTakeoff() {
 }
 
 void HttpServer::DelayedTakeoffCommand(const ros::TimerEvent&) {
+    double localization_timeout = 0.2;
+    nh_.param("/indooruav_waypoint/waypoint_tracker/parameters/odometry_timeout_s",
+              localization_timeout, localization_timeout);
+    if (!std::isfinite(localization_timeout)) localization_timeout = 0.2;
+    localization_timeout = std::max(0.01, localization_timeout);
+    auto reloc_check = nh_.serviceClient<indooruav_localize::SlamRelocCheck>("/slam_reloc_check");
+    indooruav_localize::SlamRelocCheck reloc;
+    reloc.request.code = true;
+    const bool localized = reloc_check.call(reloc) && reloc.response.status;
     bool avoidance_requested;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
+        const ros::Time now = ros::Time::now();
+        const bool localization_ready = !localization_stamp_.isZero() &&
+            localization_stamp_ >= takeoff_requested_at_ && localization_stamp_ <= now &&
+            (now - localization_stamp_).toSec() <= localization_timeout &&
+            (ros::SteadyTime::now() - localization_received_).toSec() <= localization_timeout;
+        if (!localized || !localization_ready) {
+            ROS_ERROR("[Launch] Takeoff skipped: %s",
+                      !localized ? "global relocalization is not confirmed by /slam_reloc_check"
+                                 : "no recent valid /Odometry_global for this patrol");
+            takeoff_pending_ = false;
+            return;
+        }
         avoidance_requested = forward_pause_requested_;
     }
 
