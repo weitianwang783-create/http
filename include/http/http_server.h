@@ -70,6 +70,7 @@ private:
 	ros::Timer takeoff_timer_;
 	bool takeoff_pending_ = false;
 	bool forward_pause_requested_ = false;
+	bool forward_detour_requested_ = false;
 	std::vector<pid_t> launched_pids_;
 
 	ros::Subscriber localization_sub_;

@@ -27,7 +27,8 @@ std::string ShellQuote(const std::string& value) {
     return quoted + "'";
 }
 
-std::string ForwardPauseLaunchArgs() {
+std::string ForwardPauseLaunchArgs(bool* detour_requested) {
+    *detour_requested = false;
     const std::string avoidance_package = ros::package::getPath("indooruav_avoidance");
     if (avoidance_package.empty()) {
         throw std::runtime_error("indooruav_avoidance package not found");
@@ -41,15 +42,18 @@ std::string ForwardPauseLaunchArgs() {
     }
 
     bool hover_requested = false;
+    bool stage_avoidance_requested = false;
     for (const std::string stage : {"climb", "roof_cruise", "descend"}) {
         const auto mode = modes[stage].as<std::string>();
         if (mode == "hover_only") {
             hover_requested = true;
-        } else if (mode != "off" && !(mode == "stage_avoidance" && stage != "descend")) {
+        } else if (mode == "stage_avoidance" && stage != "descend") {
+            stage_avoidance_requested = true;
+        } else if (mode != "off") {
             throw std::runtime_error("unsupported forward_pause_modes/" + stage + ": " + mode);
         }
     }
-    if (!hover_requested) return {};
+    if (!hover_requested && !stage_avoidance_requested) return {};
 
     const auto waypoint_package = ros::package::getPath("indooruav_waypoint");
     try {
@@ -75,7 +79,9 @@ std::string ForwardPauseLaunchArgs() {
         return {};
     }
 
-    return " " + ShellQuote("forward_obstacle_pause_config:=" + config_path) +
+    *detour_requested = stage_avoidance_requested;
+    return std::string(" forward_detour_enabled:=") + (stage_avoidance_requested ? "true" : "false") +
+           " " + ShellQuote("forward_obstacle_pause_config:=" + config_path) +
            " " + ShellQuote("forward_pause_cloud_frame:=" + config["cloud_frame"].as<std::string>("")) +
            " forward_pause_source_ros_clock:=" +
            (config["source_clock_confirmed"].as<bool>(false) ? "true" : "false");
@@ -903,8 +909,9 @@ void HttpServer::LocalizationCallback(const nav_msgs::Odometry::ConstPtr& msg) {
 // 收到起飞命令时启动所有节点，30秒后自动发起飞指令
 bool HttpServer::LaunchNodesForTakeoff() {
     std::string forward_pause_args;
+    bool detour_requested = false;
     try {
-        forward_pause_args = ForwardPauseLaunchArgs();
+        forward_pause_args = ForwardPauseLaunchArgs(&detour_requested);
     } catch (const std::exception& error) {
         ROS_ERROR("[Launch] Invalid forward obstacle pause configuration: %s", error.what());
         return false;
@@ -921,6 +928,7 @@ bool HttpServer::LaunchNodesForTakeoff() {
         takeoff_requested_at_ = ros::Time::now();
         localization_stamp_ = ros::Time();
         forward_pause_requested_ = !forward_pause_args.empty();
+        forward_detour_requested_ = detour_requested;
     }
 
     const std::string ws = ros::package::getPath("indooruav_http") + "/../..";
@@ -978,6 +986,7 @@ void HttpServer::DelayedTakeoffCommand(const ros::TimerEvent&) {
     reloc.request.code = true;
     const bool localized = reloc_check.call(reloc) && reloc.response.status;
     bool avoidance_requested;
+    bool detour_requested;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         const ros::Time now = ros::Time::now();
@@ -993,12 +1002,17 @@ void HttpServer::DelayedTakeoffCommand(const ros::TimerEvent&) {
             return;
         }
         avoidance_requested = forward_pause_requested_;
+        detour_requested = forward_detour_requested_;
     }
 
     bool launch_ready = true;
     if (avoidance_requested) {
         ros::V_string nodes;
         launch_ready = ros::master::getNodes(nodes);
+        if (detour_requested) {
+            launch_ready = launch_ready &&
+                std::find(nodes.begin(), nodes.end(), "/forward_detour") != nodes.end();
+        }
         for (const std::string required : {
                  "/waypoint_tracker_node", "/forward_obstacle_pause", "/livox_observation"}) {
             launch_ready = launch_ready &&
